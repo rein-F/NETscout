@@ -9,11 +9,11 @@ It includes both:
 
 ## Dashboard Preview
 
-![NETscout v-2.0](image.png)
+![NETscout v-2.0](images/image.png)
 
 ## Kali Linux Preview
 
-![NETscout on Kali Linux](kali_ss.png)
+![NETscout on Kali Linux](images/kali_ss.png)
 
 ## What This Project Does
 
