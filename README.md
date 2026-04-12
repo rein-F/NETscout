@@ -11,6 +11,10 @@ It includes both:
 
 ![NETscout v-2.0](image.png)
 
+## Kali Linux Preview
+
+![NETscout on Kali Linux](kali_ss.png)
+
 ## What This Project Does
 
 - Scans the local subnet for active hosts
@@ -27,11 +31,12 @@ It includes both:
 
 ## Requirements
 
-- Windows
+- Windows or Linux (Kali)
+- Confirmed working on Kali Linux
 - Python 3.8 or newer
 - Flask (for the web dashboard)
 
-## Quick Start
+## Quick Start (Windows)
 
 1. Open terminal in this project folder.
 2. Install Flask:
@@ -50,6 +55,27 @@ py app.py
 
 ```text
 http://127.0.0.1:5050
+```
+
+## Quick Start (Kali / Linux)
+
+1. Open terminal in this project folder.
+2. Install Flask:
+
+```bash
+python3 -m pip install flask
+```
+
+3. Start the web app:
+
+```bash
+python3 app.py --web
+```
+
+4. Or start the terminal UI:
+
+```bash
+python3 app.py --tui
 ```
 git commit -m "Netscout v1.0"
 
@@ -71,6 +97,12 @@ Run with custom speed settings:
 
 ```bash
 py wifi_scanner.py --timeout 300 --workers 128
+```
+
+Linux / Kali example:
+
+```bash
+python3 wifi_scanner.py --timeout 300 --workers 128
 ```
 
 ### CLI Options

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import ipaddress
-import re
-import socket
 import time
 from dataclasses import asdict
 from threading import Lock
@@ -12,24 +11,15 @@ from typing import Any, Dict, List
 from flask import Flask, jsonify, render_template, request
 
 from wifi_scanner import (
+    check_common_access,
     cidr_from_ip_and_mask,
     get_active_ipv4_and_mask,
-    run_command,
+    get_interface_subnets,
     scan_subnet,
 )
 
 app = Flask(__name__)
 scan_lock = Lock()
-
-COMMON_ACCESS_PORTS = [
-    (80, "HTTP"),
-    (443, "HTTPS"),
-    (22, "SSH"),
-    (3389, "RDP"),
-    (445, "SMB"),
-    (139, "NetBIOS"),
-    (53, "DNS"),
-]
 
 
 @app.get("/")
@@ -40,63 +30,6 @@ def home() -> str:
 def get_default_subnet() -> str:
     ip, mask = get_active_ipv4_and_mask()
     return cidr_from_ip_and_mask(ip, mask)
-
-
-def get_interface_subnets() -> Dict[str, str]:
-    """Extract Wi-Fi and LAN subnets from Windows ipconfig output."""
-    code, out, _ = run_command(["ipconfig"])
-    if code != 0:
-        raise RuntimeError("Could not run ipconfig.")
-
-    adapter_name: str | None = None
-    adapter_ip: str | None = None
-    adapter_mask: str | None = None
-    subnet_map: Dict[str, str] = {}
-
-    ipv4_re = re.compile(r"IPv4 Address[ .]*:[ ]*([0-9.]+)")
-    mask_re = re.compile(r"Subnet Mask[ .]*:[ ]*([0-9.]+)")
-    adapter_re = re.compile(r"adapter\s+(.+):$", re.IGNORECASE)
-
-    def commit_adapter() -> None:
-        nonlocal adapter_name, adapter_ip, adapter_mask
-        if not (adapter_name and adapter_ip and adapter_mask):
-            return
-        if adapter_ip.startswith("169.254"):
-            return
-
-        subnet = cidr_from_ip_and_mask(adapter_ip, adapter_mask)
-        name_lower = adapter_name.lower()
-
-        if any(token in name_lower for token in ["wireless", "wi-fi", "wifi"]):
-            subnet_map.setdefault("wifi", subnet)
-        if "ethernet" in name_lower:
-            subnet_map.setdefault("lan", subnet)
-
-    for raw in out.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-
-        adapter_match = adapter_re.search(line)
-        if adapter_match:
-            commit_adapter()
-            adapter_name = adapter_match.group(1)
-            adapter_ip = None
-            adapter_mask = None
-            continue
-
-        if adapter_name:
-            ip_match = ipv4_re.search(line)
-            if ip_match:
-                adapter_ip = ip_match.group(1)
-                continue
-
-            mask_match = mask_re.search(line)
-            if mask_match:
-                adapter_mask = mask_match.group(1)
-
-    commit_adapter()
-    return subnet_map
 
 
 def resolve_subnet_for_mode(mode: str) -> str:
@@ -113,31 +46,6 @@ def resolve_subnet_for_mode(mode: str) -> str:
         raise RuntimeError("No active LAN/Ethernet adapter with IPv4 was found.")
 
     raise RuntimeError("Invalid scan mode.")
-
-
-def check_common_access(ip: str, timeout_ms: int = 250) -> List[Dict[str, Any]]:
-    timeout_s = max(50, min(timeout_ms, 2000)) / 1000.0
-    results: List[Dict[str, Any]] = []
-
-    for port, name in COMMON_ACCESS_PORTS:
-        is_open = False
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.settimeout(timeout_s)
-                is_open = sock.connect_ex((ip, port)) == 0
-        except Exception:
-            is_open = False
-
-        results.append(
-            {
-                "port": port,
-                "service": name,
-                "open": is_open,
-                "label": f"{name} (:{port})",
-            }
-        )
-
-    return results
 
 
 @app.get("/api/defaults")
@@ -254,5 +162,27 @@ def api_access() -> Any:
     )
 
 
-if __name__ == "__main__":
+def run_web() -> None:
     app.run(host="127.0.0.1", port=5050, debug=False)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="NetScout web dashboard or terminal UI")
+    parser.add_argument("--tui", action="store_true", help="Run the terminal UI")
+    parser.add_argument("--web", action="store_true", help="Run the web dashboard")
+    args = parser.parse_args()
+
+    if args.tui and args.web:
+        raise SystemExit("Choose only one mode: --tui or --web")
+
+    if args.tui:
+        from netscout_tui import main as tui_main
+
+        return int(tui_main())
+
+    run_web()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

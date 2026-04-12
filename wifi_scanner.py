@@ -3,7 +3,7 @@
 Scan devices on the same local Wi-Fi/LAN network.
 
 Features:
-- Auto-detect local subnet on Windows from `ipconfig`
+- Auto-detect local subnet on Windows or Linux
 - Optional manual subnet input (CIDR)
 - Fast ping sweep with thread pool
 - Resolves MAC addresses via ARP table
@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import ipaddress
+import math
+import platform
 import re
 import socket
 import subprocess
@@ -36,47 +38,181 @@ class Device:
     hostname: str = "-"
 
 
+COMMON_ACCESS_PORTS = [
+    (80, "HTTP"),
+    (443, "HTTPS"),
+    (22, "SSH"),
+    (3389, "RDP"),
+    (445, "SMB"),
+    (139, "NetBIOS"),
+    (53, "DNS"),
+]
+
+
 def run_command(cmd: List[str]) -> Tuple[int, str, str]:
     """Run a command and capture output."""
     proc = subprocess.run(cmd, capture_output=True, text=True, shell=False)
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def is_windows() -> bool:
+    return platform.system().lower().startswith("windows")
+
+
+def is_linux() -> bool:
+    return platform.system().lower() == "linux"
+
+
+def subnet_from_ip_prefix(ip: str, prefix: str) -> str:
+    network = ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False)
+    return str(network)
+
+
 def get_active_ipv4_and_mask() -> Tuple[str, str]:
     """
-    Parse `ipconfig` output on Windows and return (ipv4, subnet_mask)
-    for the first active adapter with both values.
+    Return (ipv4, subnet_mask) for the first active adapter with both values.
     """
-    code, out, _ = run_command(["ipconfig"])
-    if code != 0:
-        raise RuntimeError("Could not run ipconfig.")
+    if is_windows():
+        code, out, _ = run_command(["ipconfig"])
+        if code != 0:
+            raise RuntimeError("Could not run ipconfig.")
 
-    ipv4 = None
-    mask = None
+        ipv4 = None
+        mask = None
 
-    ipv4_re = re.compile(r"IPv4 Address[ .]*:[ ]*([0-9.]+)")
-    mask_re = re.compile(r"Subnet Mask[ .]*:[ ]*([0-9.]+)")
+        ipv4_re = re.compile(r"IPv4 Address[ .]*:[ ]*([0-9.]+)")
+        mask_re = re.compile(r"Subnet Mask[ .]*:[ ]*([0-9.]+)")
 
-    for line in out.splitlines():
-        line = line.strip()
+        for line in out.splitlines():
+            line = line.strip()
 
-        m_ip = ipv4_re.search(line)
-        if m_ip:
-            candidate = m_ip.group(1)
-            if candidate and not candidate.startswith("169.254"):
-                ipv4 = candidate
+            m_ip = ipv4_re.search(line)
+            if m_ip:
+                candidate = m_ip.group(1)
+                if candidate and not candidate.startswith("169.254"):
+                    ipv4 = candidate
+                    continue
+
+            m_mask = mask_re.search(line)
+            if m_mask:
+                mask = m_mask.group(1)
+
+            if ipv4 and mask:
+                return ipv4, mask
+
+        raise RuntimeError(
+            "Could not auto-detect IPv4/subnet mask. Please provide --subnet manually."
+        )
+
+    if is_linux():
+        code, out, _ = run_command(["ip", "-o", "-4", "addr", "show", "scope", "global"])
+        if code != 0:
+            code, out, _ = run_command(["ip", "-o", "-4", "addr", "show"])
+        if code != 0:
+            raise RuntimeError("Could not run ip addr.")
+
+        ip_re = re.compile(r"\d+:\s+(\S+)\s+inet\s+([0-9.]+)/(\d+)")
+        for line in out.splitlines():
+            match = ip_re.search(line)
+            if not match:
+                continue
+            ip = match.group(2)
+            prefix = match.group(3)
+            if ip.startswith("169.254"):
+                continue
+            mask = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").netmask)
+            return ip, mask
+
+        raise RuntimeError(
+            "Could not auto-detect IPv4/subnet mask. Please provide --subnet manually."
+        )
+
+    raise RuntimeError("Unsupported platform for auto-detect.")
+
+
+def get_interface_subnets() -> Dict[str, str]:
+    """Extract Wi-Fi and LAN subnets from system network output."""
+    subnet_map: Dict[str, str] = {}
+
+    if is_windows():
+        code, out, _ = run_command(["ipconfig"])
+        if code != 0:
+            raise RuntimeError("Could not run ipconfig.")
+
+        adapter_name: str | None = None
+        adapter_ip: str | None = None
+        adapter_mask: str | None = None
+
+        ipv4_re = re.compile(r"IPv4 Address[ .]*:[ ]*([0-9.]+)")
+        mask_re = re.compile(r"Subnet Mask[ .]*:[ ]*([0-9.]+)")
+        adapter_re = re.compile(r"adapter\s+(.+):$", re.IGNORECASE)
+
+        def commit_adapter() -> None:
+            nonlocal adapter_name, adapter_ip, adapter_mask
+            if not (adapter_name and adapter_ip and adapter_mask):
+                return
+            if adapter_ip.startswith("169.254"):
+                return
+
+            subnet = cidr_from_ip_and_mask(adapter_ip, adapter_mask)
+            name_lower = adapter_name.lower()
+
+            if any(token in name_lower for token in ["wireless", "wi-fi", "wifi"]):
+                subnet_map.setdefault("wifi", subnet)
+            if "ethernet" in name_lower:
+                subnet_map.setdefault("lan", subnet)
+
+        for raw in out.splitlines():
+            line = raw.strip()
+            if not line:
                 continue
 
-        m_mask = mask_re.search(line)
-        if m_mask:
-            mask = m_mask.group(1)
+            adapter_match = adapter_re.search(line)
+            if adapter_match:
+                commit_adapter()
+                adapter_name = adapter_match.group(1)
+                adapter_ip = None
+                adapter_mask = None
+                continue
 
-        if ipv4 and mask:
-            return ipv4, mask
+            if adapter_name:
+                ip_match = ipv4_re.search(line)
+                if ip_match:
+                    adapter_ip = ip_match.group(1)
+                    continue
 
-    raise RuntimeError(
-        "Could not auto-detect IPv4/subnet mask. Please provide --subnet manually."
-    )
+                mask_match = mask_re.search(line)
+                if mask_match:
+                    adapter_mask = mask_match.group(1)
+
+        commit_adapter()
+        return subnet_map
+
+    if is_linux():
+        code, out, _ = run_command(["ip", "-o", "-4", "addr", "show", "scope", "global"])
+        if code != 0:
+            raise RuntimeError("Could not run ip addr.")
+
+        ip_re = re.compile(r"\d+:\s+(\S+)\s+inet\s+([0-9.]+)/(\d+)")
+        for line in out.splitlines():
+            match = ip_re.search(line)
+            if not match:
+                continue
+            ifname = match.group(1).lower()
+            ip = match.group(2)
+            prefix = match.group(3)
+            if ip.startswith("169.254"):
+                continue
+            subnet = subnet_from_ip_prefix(ip, prefix)
+
+            if ifname.startswith("wl") or any(token in ifname for token in ["wlan", "wifi"]):
+                subnet_map.setdefault("wifi", subnet)
+            if ifname.startswith("en") or ifname.startswith("eth"):
+                subnet_map.setdefault("lan", subnet)
+
+        return subnet_map
+
+    raise RuntimeError("Unsupported platform for interface detection.")
 
 
 def cidr_from_ip_and_mask(ip: str, mask: str) -> str:
@@ -87,37 +223,68 @@ def cidr_from_ip_and_mask(ip: str, mask: str) -> str:
 
 def ping_once(ip: str, timeout_ms: int) -> bool:
     """
-    Ping one host on Windows.
-    -n 1: one request
-    -w timeout: timeout in ms
+    Ping one host using platform-specific ping.
     """
-    code, _, _ = run_command(["ping", "-n", "1", "-w", str(timeout_ms), ip])
+    if is_windows():
+        code, _, _ = run_command(["ping", "-n", "1", "-w", str(timeout_ms), ip])
+        return code == 0
+
+    timeout_s = max(1, int(math.ceil(timeout_ms / 1000.0)))
+    code, _, _ = run_command(["ping", "-c", "1", "-W", str(timeout_s), ip])
     return code == 0
 
 
 def parse_arp_table() -> Dict[str, str]:
     """Read ARP table and map IP -> MAC address."""
-    code, out, _ = run_command(["arp", "-a"])
+    mapping: Dict[str, str] = {}
+
+    if is_windows():
+        code, out, _ = run_command(["arp", "-a"])
+        if code != 0:
+            return {}
+
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+
+            parts = re.split(r"\s+", line)
+            if len(parts) < 2:
+                continue
+
+            ip_candidate = parts[0]
+            mac_candidate = parts[1].lower()
+
+            if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip_candidate) and re.match(
+                r"^[0-9a-f]{2}(-[0-9a-f]{2}){5}$", mac_candidate
+            ):
+                mapping[ip_candidate] = mac_candidate
+
+        return mapping
+
+    code, out, _ = run_command(["ip", "neigh", "show"])
+    if code == 0:
+        neigh_re = re.compile(
+            r"^(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+([0-9a-f:]{17})",
+            re.IGNORECASE,
+        )
+        for line in out.splitlines():
+            line = line.strip()
+            match = neigh_re.search(line)
+            if match:
+                mapping[match.group(1)] = match.group(2).lower()
+        return mapping
+
+    code, out, _ = run_command(["arp", "-n"])
     if code != 0:
         return {}
 
-    mapping: Dict[str, str] = {}
+    arp_re = re.compile(r"^(\d+\.\d+\.\d+\.\d+)\s+.*\s+([0-9a-f:]{17})\s+", re.IGNORECASE)
     for line in out.splitlines():
         line = line.strip()
-        if not line:
-            continue
-
-        parts = re.split(r"\s+", line)
-        if len(parts) < 2:
-            continue
-
-        ip_candidate = parts[0]
-        mac_candidate = parts[1].lower()
-
-        if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip_candidate) and re.match(
-            r"^[0-9a-f]{2}(-[0-9a-f]{2}){5}$", mac_candidate
-        ):
-            mapping[ip_candidate] = mac_candidate
+        match = arp_re.search(line)
+        if match:
+            mapping[match.group(1)] = match.group(2).lower()
 
     return mapping
 
@@ -165,6 +332,31 @@ def scan_subnet(subnet: str, timeout_ms: int, workers: int) -> List[Device]:
     return devices
 
 
+def check_common_access(ip: str, timeout_ms: int = 250) -> List[Dict[str, object]]:
+    timeout_s = max(50, min(timeout_ms, 2000)) / 1000.0
+    results: List[Dict[str, object]] = []
+
+    for port, name in COMMON_ACCESS_PORTS:
+        is_open = False
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout_s)
+                is_open = sock.connect_ex((ip, port)) == 0
+        except Exception:
+            is_open = False
+
+        results.append(
+            {
+                "port": port,
+                "service": name,
+                "open": is_open,
+                "label": f"{name} (:{port})",
+            }
+        )
+
+    return results
+
+
 def print_devices(devices: List[Device]) -> None:
     """Pretty-print device table."""
     if not devices:
@@ -189,7 +381,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--subnet",
-        help="Subnet in CIDR format, e.g. 192.168.1.0/24. If omitted, auto-detect from ipconfig.",
+        help="Subnet in CIDR format, e.g. 192.168.1.0/24. If omitted, auto-detects from the OS.",
     )
     parser.add_argument(
         "--timeout",
