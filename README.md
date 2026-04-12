@@ -13,7 +13,7 @@ It includes both:
 
 ## Kali Linux Preview
 
-![NETscout on Kali Linux](images/kali_ss.png)
+![NETscout on Kali Linux](images/kali_ss1.png)
 
 ## What This Project Does
 
